@@ -8,7 +8,7 @@ Champollion is a CLI-only program.
 
 ### Parameters
 
-`Champollion <files or directories> [-p <output directory>] [-a [<assembly directory>]] [-c] [-t]`
+`Champollion <files or directories> [-p <output directory>] [-a [<assembly directory>]] [-c] [-t]` :)
 
 | Short                     | Long                         | Description                                                  |
 | ------------------------- | ---------------------------- | ------------------------------------------------------------ |
