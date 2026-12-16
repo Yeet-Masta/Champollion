@@ -1,4 +1,12 @@
+#pragma once
+#include <cstddef>
 #include <string>
+#ifdef _WIN32
+#include <cstring>
+#else
+#include <strings.h>
+#endif
+
 inline int caselessCompare(const char *a, const char *b, size_t len) {
 #ifdef _WIN32
   return _strnicmp(a, b, len);

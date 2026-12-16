@@ -17,24 +17,10 @@ jobs:
     runs-on: windows-latest
 
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v5
 
-    - name: Setup vcpkg (with caching)
-      uses: actions/cache@v3
-      id: cache-vcpkg
-      with:
-        path: vcpkg
-        key: ${{ runner.os }}-vcpkg-${{ hashFiles('**/vcpkg.json', '**/vcpkg-configuration.json') }}
-        restore-keys: |
-          ${{ runner.os }}-vcpkg-
-
-    - name: Bootstrap vcpkg (if not cached)
-      if: steps.cache-vcpkg.outputs.cache-hit != 'true'
-      shell: bash
-      run: |
-        git clone https://github.com/microsoft/vcpkg.git vcpkg
-        ./vcpkg/bootstrap-vcpkg.bat
-
+    # Uses the vcpkg that ships on the runner image. vcpkg.json (manifest mode)
+    # installs Boost.program_options and fmt during the configure step.
     - name: Configure CMake (with vcpkg)
       shell: pwsh
       run: |
@@ -42,14 +28,12 @@ jobs:
           -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}} `
           -DCHAMPOLLION_USE_STATIC_RUNTIME:BOOL=TRUE `
           -DCMAKE_INSTALL_PREFIX:STRING=${{github.workspace}}/build/extern `
-          -DCMAKE_TOOLCHAIN_FILE=${{github.workspace}}/vcpkg/scripts/buildsystems/vcpkg.cmake `
-          -DVCPKG_TARGET_TRIPLET=x64-windows-static `
-          -DVCPKG_OVERLAY_PORTS=${{github.workspace}}/vcpkg-ports `
-          -DCMAKE_PREFIX_PATH=${{github.workspace}}/vcpkg/installed/x64-windows-static
+          -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
+          -DVCPKG_TARGET_TRIPLET=x64-windows-static
 
     - name: Build
       shell: bash
-      run: cmake --build ${{github.workspace}}/build --config ${{env.BUILD_TYPE}}
+      run: cmake --build build --config ${{env.BUILD_TYPE}}
 
     - name: Upload a Build Artifact
       uses: actions/upload-artifact@v4
@@ -57,6 +41,20 @@ jobs:
         name: ${{env.PROJECT_NAME}}
         path: build/Champollion/Release/Champollion.exe
         retention-days: 90
+
+  build-linux:
+    # Quick portability check: builds with the distro's Boost and fmt.
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v5
+    - name: Install dependencies
+      run: sudo apt-get update && sudo apt-get install -y libboost-program-options-dev libfmt-dev
+    - name: Configure
+      run: cmake -B build -DCMAKE_BUILD_TYPE=${{env.BUILD_TYPE}}
+    - name: Build
+      run: cmake --build build -j"$(nproc)"
+    - name: Smoke test
+      run: ./build/Champollion/Champollion --version
 
   release:
     if: startsWith(github.ref, 'refs/tags/')
@@ -76,7 +74,7 @@ jobs:
           cd artifacts/${{ env.PROJECT_NAME }}
           zip -r9 "../${{ env.PROJECT_NAME }}-${{ github.ref_name }}.zip" *
       - name: Release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           files: |
             artifacts/${{ env.PROJECT_NAME }}-${{ github.ref_name }}.zip

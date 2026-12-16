@@ -10,7 +10,10 @@ namespace options = boost::program_options;
 namespace fs = std::filesystem;
 
 #include <chrono>
-#include <future>
+#include <algorithm>
+#include <atomic>
+#include <thread>
+#include <vector>
 #include <ctime>
 
 #include "Pex/Binary.hpp"
@@ -284,7 +287,16 @@ ProcessResults processFile(fs::path file, Params params)
     if (params.recreateDirStructure && (pex.getGameType() == Pex::Binary::Fallout4Script || pex.getGameType() == Pex::Binary::StarfieldScript) && pex.getObjects().size() > 0){
         std::string script_path = pex.getObjects()[0].getName().asString();
         std::replace(script_path.begin(), script_path.end(), ':', '/');
-        dir_structure = fs::path(script_path).remove_filename();
+        // The object name comes from the (untrusted) PEX file. Keep only plain
+        // path components so a crafted name can't escape the output directory.
+        fs::path safe_path;
+        for (const auto& part : fs::path(script_path).relative_path()) {
+            if (part.empty() || part == "." || part == ".." || part.has_root_name() || part.has_root_directory()) {
+                continue;
+            }
+            safe_path /= part;
+        }
+        dir_structure = safe_path.remove_filename();
     } else if (!params.parentDir.empty()) {
       dir_structure = fs::relative(file, params.parentDir).remove_filename();
     }
@@ -355,83 +367,80 @@ int main(int argc, char* argv[])
     if (result == Good)
     {
         auto start = std::chrono::steady_clock::now();
-        // ignore parallel if we are printing info
-        if(!args.parallel || args.printInfo || args.printCompileTime)
+
+        // Gather every file to process first, with the parent dir used for -r.
+        struct Job { fs::path file; fs::path parentDir; };
+        std::vector<Job> jobs;
+        auto isPex = [](const fs::path& p) {
+            return caselessCompare(p.extension().string().c_str(), ".pex") == 0;
+        };
+        for (auto& path : args.inputs)
         {
-            for (auto path : args.inputs)
+            if (args.recursive && fs::is_directory(path)) {
+                for (auto& entry : fs::recursive_directory_iterator(path)) {
+                    if (entry.is_regular_file() && isPex(entry.path())) {
+                        jobs.push_back({entry.path(), path});
+                    }
+                }
+            } else if (fs::is_directory(path)) {
+                for (auto& entry : fs::directory_iterator(path)) {
+                    if (entry.is_regular_file() && isPex(entry.path())) {
+                        jobs.push_back({entry.path(), fs::path()});
+                    }
+                }
+            } else {
+                jobs.push_back({path, fs::path()});
+            }
+        }
+
+        auto runJob = [&args](const Job& job) {
+            Params params = args;
+            params.parentDir = job.parentDir;
+            try {
+                return processFile(job.file, params);
+            } catch (std::exception& ex) {
+                ProcessResults failed;
+                failed.output.push_back(fmt::format("ERROR: {} : {}", job.file.string(), ex.what()));
+                failed.failed = true;
+                return failed;
+            }
+        };
+
+        // ignore parallel if we are printing info
+        if (!args.parallel || args.printInfo || args.printCompileTime || jobs.size() < 2)
+        {
+            for (auto& job : jobs)
             {
-                if (args.recursive && fs::is_directory(path)){
-                    args.parentDir = path;
-                    // recursively get all files in the directory
-                    for (auto& entry : fs::recursive_directory_iterator(path)){
-                        if (fs::is_regular_file(entry) && caselessCompare(entry.path().extension().string().c_str(), ".pex") == 0){
-                            processResult(processFile(entry, args), args);
-                        }
-                    }
-                } else if (fs::is_directory(path)){
-                    args.parentDir = fs::path();
-                    fs::directory_iterator end;
-                    fs::directory_iterator entry(path);
-                    while(entry != end)
-                    {
-                        if (caselessCompare(entry->path().extension().string().c_str(), ".pex") == 0)
-                        {
-                            processResult(processFile(path, args), args);
-                        }
-                        entry++;
-                    }
-                }
-                else
-                {
-                  args.parentDir = fs::path();
-                  processResult(processFile(path, args), args);
-                }
+                processResult(runJob(job), args);
             }
         }
         else
         {
-            std::vector<std::future<ProcessResults>> results;
-            for (auto& path : args.inputs)
+            // Use a fixed number of worker threads instead of one thread per file,
+            // which could start thousands of threads on a full scripts folder.
+            std::vector<ProcessResults> results(jobs.size());
+            std::atomic<size_t> next{0};
+            size_t workerCount = std::max(1u, std::thread::hardware_concurrency());
+            workerCount = std::min(workerCount, jobs.size());
+            std::vector<std::thread> workers;
+            workers.reserve(workerCount);
+            for (size_t w = 0; w < workerCount; ++w)
             {
-
-                if (args.recursive && fs::is_directory(path)){
-                  args.parentDir = path;
-                  // recursively get all files in the directory
-                  for (auto& entry : fs::recursive_directory_iterator(path)){
-                    if (fs::is_regular_file(entry) && caselessCompare(entry.path().extension().string().c_str(), ".pex") == 0){
-                        results.push_back(std::move(std::async(std::launch::async, processFile, fs::path(entry.path()), args)));
-                    }
-                  }
-                }
-                else if (fs::is_directory(path))
-                {
-                    args.parentDir = fs::path();
-                    fs::directory_iterator end;
-                    fs::directory_iterator entry(path);
-                    while(entry != end)
+                workers.emplace_back([&]() {
+                    for (size_t i = next++; i < jobs.size(); i = next++)
                     {
-                        if (caselessCompare(entry->path().extension().string().c_str(), ".pex") == 0)
-                        {
-
-                            results.push_back(std::move(std::async(std::launch::async, processFile, fs::path(entry->path()), args)));
-                        }
-                        entry++;
+                        results[i] = runJob(jobs[i]);
                     }
-                }
-                else
-                {
-                    args.parentDir = fs::path();
-                    results.push_back(std::move(std::async(std::launch::async, processFile, path, args)));
-                }
+                });
             }
-
+            for (auto& worker : workers)
+            {
+                worker.join();
+            }
             for (auto& result : results)
             {
-                auto pResult = result.get();
-                processResult(pResult, args);
+                processResult(result, args);
             }
-            countFiles = results.size();
-
         }
         auto end = std::chrono::steady_clock::now();
         auto diff = end - start;
