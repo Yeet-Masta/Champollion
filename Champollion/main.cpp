@@ -284,7 +284,16 @@ ProcessResults processFile(fs::path file, Params params)
     if (params.recreateDirStructure && (pex.getGameType() == Pex::Binary::Fallout4Script || pex.getGameType() == Pex::Binary::StarfieldScript) && pex.getObjects().size() > 0){
         std::string script_path = pex.getObjects()[0].getName().asString();
         std::replace(script_path.begin(), script_path.end(), ':', '/');
-        dir_structure = fs::path(script_path).remove_filename();
+        // The object name comes from the (untrusted) PEX file. Keep only plain
+        // path components so a crafted name can't escape the output directory.
+        fs::path safe_path;
+        for (const auto& part : fs::path(script_path).relative_path()) {
+            if (part.empty() || part == "." || part == ".." || part.has_root_name() || part.has_root_directory()) {
+                continue;
+            }
+            safe_path /= part;
+        }
+        dir_structure = safe_path.remove_filename();
     } else if (!params.parentDir.empty()) {
       dir_structure = fs::relative(file, params.parentDir).remove_filename();
     }
